@@ -1,12 +1,13 @@
 /**
  * Phase 16 — notification channels (§10.7). An in-app channel writes the `notifications`
- * row; a console channel logs in dev. The extension point (`email`, `webPush`) lets a future
+ * row; a console channel logs in dev. The extension point (`email`, `push`) lets a future
  * channel plug in without touching the business logic in `service.ts`.
  */
 
 import type { DbClient } from "@/server/db/helpers";
 import { notifications } from "@/server/db/schema";
 import { log } from "@/lib/log";
+import { sendExpoPush } from "@/server/domain/push/expo";
 import { isPushConfigured, sendPush } from "@/server/domain/push/server";
 import { deleteSubscription, isDemoUser, listSubscriptions } from "@/server/domain/push/store";
 import type { NotificationType } from "@/shared/enums";
@@ -77,19 +78,27 @@ export const consoleChannel: NotificationChannel = {
 };
 
 /**
- * Web push channel — the `webPush` extension point the header comment describes. Fans out to
- * every browser/device the user granted the push permission on, so a notification reaches them
- * with the app closed. Delivery is best-effort and MUST NOT break the in-app row, so every
- * failure is swallowed here rather than propagated into `create()`.
+ * Notification types the native app already covers with *local* on-device reminders (see
+ * `apps/mobile/src/lib/notifications.ts`). Local scheduling fires with no network and no server
+ * uptime, which is when a dose reminder matters most — so pushing the same instant from the
+ * server too would only double-buzz the phone. Everything a device cannot know locally
+ * (missed-dose escalation, caregiver alerts, insights, system) still goes out to every device.
+ */
+const LOCALLY_COVERED_TYPES = new Set<NotificationType>(["upcoming_dose", "due_dose"]);
+
+/**
+ * Push channel — the `push` extension point the header comment describes. Fans out to every
+ * browser (VAPID web push) and phone (Expo Push Service) the user granted the push permission
+ * on, so a notification reaches them with the app closed. Delivery is best-effort and MUST NOT
+ * break the in-app row, so every failure is swallowed here rather than propagated into
+ * `create()`.
  *
  * Ordering note: it is appended after `inAppChannel`, so if a push send ever rejected, the
  * authoritative in-app row is already committed.
  */
-export const webPushChannel: NotificationChannel = {
-  name: "web-push",
+export const pushChannel: NotificationChannel = {
+  name: "push",
   deliver: async (db, input) => {
-    if (!isPushConfigured()) return;
-
     // Fan out first: the overwhelming majority of users have no subscription, and this keeps the
     // demo check off the hot path entirely.
     const subscriptions = await listSubscriptions(db, input.userId);
@@ -98,23 +107,43 @@ export const webPushChannel: NotificationChannel = {
     // Demo workspaces run on a simulated clock — never fire a real push for simulated time.
     if (await isDemoUser(db, input.userId)) return;
 
-    const results = await Promise.all(
-      subscriptions.map(async (subscription) => ({
-        subscription,
-        result: await sendPush(subscription, {
-          title: input.title,
-          body: input.body,
-          tag: input.entityId ?? undefined,
-          url: pushTargetHref(input.entityType, input.entityId),
-        }),
-      })),
-    );
+    const payload = {
+      title: input.title,
+      body: input.body,
+      tag: input.entityId ?? undefined,
+      url: pushTargetHref(input.entityType, input.entityId),
+    };
 
-    // A 404/410 means the push service dropped the endpoint for good — reap the row so the
-    // fan-out does not keep paying for a dead subscription.
-    for (const { subscription, result } of results) {
+    // One promise per deliverable subscription. Web rows need VAPID + their key pair; expo rows
+    // need no server config but skip the locally-covered dose types (see above).
+    const webReady = isPushConfigured();
+    const deliveries = subscriptions.flatMap((subscription) => {
+      if (subscription.channel === "expo") {
+        if (LOCALLY_COVERED_TYPES.has(input.type)) return [];
+        return [
+          sendExpoPush(subscription.endpoint, payload).then((result) => ({
+            endpoint: subscription.endpoint,
+            result,
+          })),
+        ];
+      }
+      const { p256dh, auth } = subscription;
+      if (!webReady || !p256dh || !auth) return [];
+      return [
+        sendPush({ endpoint: subscription.endpoint, p256dh, auth }, payload).then((result) => ({
+          endpoint: subscription.endpoint,
+          result,
+        })),
+      ];
+    });
+
+    const results = await Promise.all(deliveries);
+
+    // Web 404/410 and expo DeviceNotRegistered both surface as `gone`: the push service dropped
+    // the endpoint/token for good — reap the row so the fan-out does not keep paying for it.
+    for (const { endpoint, result } of results) {
       if (result.status === "gone") {
-        await deleteSubscription(db, subscription.endpoint).catch(() => void 0);
+        await deleteSubscription(db, endpoint).catch(() => void 0);
       }
     }
 
@@ -126,8 +155,4 @@ export const webPushChannel: NotificationChannel = {
 };
 
 /** Default channel set for `notifications.create` (override in tests). */
-export const defaultChannels: NotificationChannel[] = [
-  inAppChannel,
-  consoleChannel,
-  webPushChannel,
-];
+export const defaultChannels: NotificationChannel[] = [inAppChannel, consoleChannel, pushChannel];
