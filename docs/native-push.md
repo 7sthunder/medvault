@@ -3,10 +3,10 @@
 Two delivery mechanisms share one server-side fan-out; both are best-effort mirrors of the
 authoritative in-app `notifications` row and can never break it.
 
-| Channel | Transport | Credentials | Covers |
-| --- | --- | --- | --- |
-| `web` | VAPID web push (`web-push`) | `NEXT_PUBLIC_VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` env vars | Browsers (and installed PWAs, incl. iOS 16.4+) |
-| `expo` | Expo Push Service (`expo-server-sdk`) | None on the server — APNs/FCM keys live in the Expo project | Native iOS/Android builds of `apps/mobile` |
+| Channel | Transport                             | Credentials                                                                   | Covers                                         |
+| ------- | ------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------- |
+| `web`   | VAPID web push (`web-push`)           | `NEXT_PUBLIC_VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` env vars | Browsers (and installed PWAs, incl. iOS 16.4+) |
+| `expo`  | Expo Push Service (`expo-server-sdk`) | None on the server — APNs/FCM keys live in the Expo project                   | Native iOS/Android builds of `apps/mobile`     |
 
 Dose-time reminders (`upcoming_dose`, `due_dose`) are **not** remote-pushed to native
 devices: the app schedules those locally (`apps/mobile/src/lib/notifications.ts`), which
@@ -26,7 +26,7 @@ escalations, caregiver alerts, insights and system messages still reach every de
 3. **Receive** — web: `public/sw.js` shows the notification and routes the click.
    Native: expo-notifications shows it on the `alerts` Android channel; a tap is routed by
    `mobileRouteForPush` (`data.url` carries the web-style route).
-4. **Sign-out (mobile)** — `session-provider` unsubscribes the token *before* the session
+4. **Sign-out (mobile)** — `session-provider` unsubscribes the token _before_ the session
    cookie is cleared, so a signed-out phone stops receiving the previous account's alerts.
 
 ## One-time native setup (cannot be done from code)
