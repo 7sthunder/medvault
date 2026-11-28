@@ -405,13 +405,20 @@ export const notifications = pgTable(
   ],
 );
 
-/* ── §8.11b push_subscriptions (web push) ── */
+/* ── §8.11b push_subscriptions (web + expo push) ── */
+
+/** Delivery channel for a push subscription row. */
+export const PUSH_CHANNELS = ["web", "expo"] as const;
+export type PushChannel = (typeof PUSH_CHANNELS)[number];
 
 /**
  * One row per browser/device that granted the push permission for `userId`. `endpoint` is the
- * push service URL and is globally unique, so re-subscribing the same browser upserts onto the
- * existing row instead of accumulating duplicates. Rows are deleted by the server when the push
- * service reports 404/410 (the subscription is gone) and cascade when the user is deleted.
+ * push service URL (web) or the Expo push token (native app) and is globally unique, so
+ * re-subscribing the same device upserts onto the existing row instead of accumulating
+ * duplicates. `p256dh`/`auth` are only populated for `channel = "web"` — an Expo token carries
+ * no client-side keys, so they are nullable. Rows are deleted by the server when the push
+ * service reports 404/410 (web) or DeviceNotRegistered (expo), and cascade when the user is
+ * deleted.
  */
 export const pushSubscriptions = pgTable(
   "push_subscriptions",
@@ -420,9 +427,10 @@ export const pushSubscriptions = pgTable(
     userId: text("user_id")
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
+    channel: text("channel").$type<PushChannel>().notNull().default("web"),
     endpoint: text("endpoint").notNull(),
-    p256dh: text("p256dh").notNull(),
-    auth: text("auth").notNull(),
+    p256dh: text("p256dh"),
+    auth: text("auth"),
     userAgent: text("user_agent"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
