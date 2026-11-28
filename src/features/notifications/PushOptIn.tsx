@@ -89,6 +89,7 @@ export function PushOptIn() {
       // The DOM `PushSubscription` does not expose its keys directly; serialise it instead.
       const json = subscription.toJSON();
       await subscribe.mutateAsync({
+        channel: "web",
         endpoint: subscription.endpoint,
         keys: { p256dh: json.keys?.p256dh ?? "", auth: json.keys?.auth ?? "" },
       });

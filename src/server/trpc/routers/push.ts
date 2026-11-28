@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { publicVapidKey } from "@/server/domain/push/server";
+import { isExpoPushToken } from "@/server/domain/push/expo";
 import {
   deleteSubscription,
   deleteSubscriptionsForUser,
@@ -11,24 +12,32 @@ import { headers } from "next/headers";
 import { protectedProcedure, router } from "../trpc";
 
 /**
- * Web push router (§10.7 `webPush` channel). `subscribe` stores the browser's PushSubscription so
- * `webPushChannel` can reach the device later; `unsubscribe` revokes it. `publicKey` exposes the
- * VAPID public key, which is safe to ship to the browser.
+ * Push router (§10.7 `webPush` channel + native Expo channel). `subscribe` stores the device's
+ * push credentials — a browser's VAPID PushSubscription or an Expo push token — so the push
+ * channel can reach it later; `unsubscribe` revokes one device. `publicKey` exposes the VAPID
+ * public key, which is safe to ship to the browser.
  */
 export const pushRouter = router({
-  /** VAPID public key + whether this origin can use push at all. */
+  /** VAPID public key + whether this origin can use web push at all. */
   publicKey: protectedProcedure.query(async () => {
     const publicKey = publicVapidKey();
     return { publicKey, enabled: publicKey !== null };
   }),
 
-  /** Register this browser's push subscription against the signed-in user. */
+  /** Register this device's push subscription against the signed-in user. */
   subscribe: protectedProcedure
     .input(
-      z.object({
-        endpoint: z.string().url().max(2048),
-        keys: z.object({ p256dh: z.string().min(1).max(512), auth: z.string().min(1).max(512) }),
-      }),
+      z.discriminatedUnion("channel", [
+        z.object({
+          channel: z.literal("web"),
+          endpoint: z.string().url().max(2048),
+          keys: z.object({ p256dh: z.string().min(1).max(512), auth: z.string().min(1).max(512) }),
+        }),
+        z.object({
+          channel: z.literal("expo"),
+          token: z.string().max(512).refine(isExpoPushToken, { message: "not an Expo push token" }),
+        }),
+      ]),
     )
     .mutation(async ({ ctx, input }) => {
       const headerList = await headers();
@@ -37,9 +46,9 @@ export const pushRouter = router({
       return { ok: true };
     }),
 
-  /** Revoke a single device (this browser). */
+  /** Revoke a single device (this browser, identified by its endpoint / Expo token). */
   unsubscribe: protectedProcedure
-    .input(z.object({ endpoint: z.string().url().max(2048) }))
+    .input(z.object({ endpoint: z.string().min(1).max(2048) }))
     .mutation(async ({ ctx, input }) => {
       await deleteSubscription(ctx.db, input.endpoint);
       return { ok: true };

@@ -1,7 +1,8 @@
 /**
- * Push subscription persistence. One row per granted browser/device; the endpoint is the natural
- * key so re-subscribing (which happens on every page load, and after any VAPID rotation) is an
- * upsert rather than an ever-growing pile of duplicates.
+ * Push subscription persistence. One row per granted browser/device; the endpoint (web) or Expo
+ * push token (native) is the natural key, so re-subscribing (which happens on every page load /
+ * app launch, and after any credential rotation) is an upsert rather than an ever-growing pile
+ * of duplicates.
  */
 
 import { eq } from "drizzle-orm";
@@ -9,12 +10,20 @@ import { eq } from "drizzle-orm";
 import type { DbClient } from "@/server/db/helpers";
 import { uuidv7 } from "@/server/db/helpers";
 import { demoStates, pushSubscriptions } from "@/server/db/schema";
+import type { PushChannel } from "@/server/db/schema";
 
-export interface SubscriptionInput {
-  endpoint: string;
-  keys: { p256dh: string; auth: string };
-  userAgent?: string | null;
-}
+/**
+ * What a client hands `subscribe`: a browser sends its VAPID web-push subscription, the Expo
+ * app sends its push token. Both land in the same table, distinguished by `channel`.
+ */
+export type SubscriptionInput =
+  | {
+      channel: "web";
+      endpoint: string;
+      keys: { p256dh: string; auth: string };
+      userAgent?: string | null;
+    }
+  | { channel: "expo"; token: string; userAgent?: string | null };
 
 /** Register (or re-register) a subscription for `userId`. */
 export async function saveSubscription(
@@ -23,14 +32,20 @@ export async function saveSubscription(
   input: SubscriptionInput,
 ): Promise<{ id: string }> {
   const now = new Date();
+  const channel: PushChannel = input.channel;
+  const endpoint = input.channel === "expo" ? input.token : input.endpoint;
+  const p256dh = input.channel === "web" ? input.keys.p256dh : null;
+  const auth = input.channel === "web" ? input.keys.auth : null;
+
   const [row] = await db
     .insert(pushSubscriptions)
     .values({
       id: uuidv7(),
       userId,
-      endpoint: input.endpoint,
-      p256dh: input.keys.p256dh,
-      auth: input.keys.auth,
+      channel,
+      endpoint,
+      p256dh,
+      auth,
       userAgent: input.userAgent ?? null,
       createdAt: now,
       lastUsedAt: now,
@@ -41,8 +56,9 @@ export async function saveSubscription(
         // Re-point the endpoint at whoever owns it now, so signing in as another account on the
         // same browser never leaves a stale owner's row receiving pushes.
         userId,
-        p256dh: input.keys.p256dh,
-        auth: input.keys.auth,
+        channel,
+        p256dh,
+        auth,
         userAgent: input.userAgent ?? null,
         lastUsedAt: now,
       },
@@ -56,6 +72,7 @@ export async function listSubscriptions(db: DbClient, userId: string) {
   return db
     .select({
       id: pushSubscriptions.id,
+      channel: pushSubscriptions.channel,
       endpoint: pushSubscriptions.endpoint,
       p256dh: pushSubscriptions.p256dh,
       auth: pushSubscriptions.auth,
@@ -64,7 +81,7 @@ export async function listSubscriptions(db: DbClient, userId: string) {
     .where(eq(pushSubscriptions.userId, userId));
 }
 
-/** Drop a single subscription by endpoint (used on 404/410 and on explicit opt-out). */
+/** Drop a single subscription by endpoint/token (used on 404/410 web, DeviceNotRegistered expo, and on explicit opt-out). */
 export async function deleteSubscription(db: DbClient, endpoint: string): Promise<void> {
   await db.delete(pushSubscriptions).where(eq(pushSubscriptions.endpoint, endpoint));
 }
