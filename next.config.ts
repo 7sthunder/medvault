@@ -21,7 +21,10 @@ const nextConfig: NextConfig = {
   //
   // `pg-native` is the optional native accelerator `pg/lib/native` probes for; it is a compiled
   // addon and must never be bundled.
-  serverExternalPackages: ["web-push", "pg-native"],
+  //
+  // `expo-server-sdk` is ESM-only; externing it lets the lazy `import()` in
+  // `src/server/domain/push/expo.ts` resolve the real module from `node_modules` at runtime.
+  serverExternalPackages: ["web-push", "pg-native", "expo-server-sdk"],
   webpack: (config, { nextRuntime, webpack }) => {
     // `instrumentation.ts` is compiled twice: once for Node, once for Edge. The Edge pass has no
     // `fs` / `net` / `tls`, so the whole `pg` graph has to be kept out of that bundle —
