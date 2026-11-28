@@ -3,6 +3,7 @@ import { StatusBar } from "expo-status-bar";
 import { View } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
+import { usePushRegistration } from "@/hooks/use-push-registration";
 import { useReminderSync } from "@/hooks/use-reminder-sync";
 import { SessionProvider, useSession } from "@/providers/session-provider";
 import { TRPCProvider } from "@/providers/trpc-provider";
@@ -42,6 +43,9 @@ function Shell() {
 
   // Keeps on-device dose reminders in step with the schedule (see `lib/notifications`).
   useReminderSync();
+
+  // Registers this device for server-driven push and routes notification taps to deep links.
+  usePushRegistration();
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>

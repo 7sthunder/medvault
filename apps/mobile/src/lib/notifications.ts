@@ -1,5 +1,7 @@
 import { Platform } from "react-native";
 
+import Constants, { ExecutionEnvironment } from "expo-constants";
+
 import { expandSchedule } from "@shared/calc/schedule";
 import type { MedicationDTO } from "@shared/types";
 import { addLocalDays, localDateKey } from "@shared/times";
@@ -18,8 +20,8 @@ import { addLocalDays, localDateKey } from "@shared/times";
  *
  * So the module is resolved through a guarded, memoised accessor instead. Nothing throws at import
  * time, and if the native module is unavailable every entry point below degrades to a harmless
- * no-op rather than taking the app down. Local scheduled reminders still work under Expo Go — only
- * *remote* push is unavailable there, which this app does not use on mobile anyway (see below).
+ * no-op rather than taking the app down. Remote push registration (see the bottom of this file)
+ * is additionally skipped under Expo Go, where the Expo push token API is unavailable.
  */
 type NotificationsModule = typeof import("expo-notifications");
 
@@ -41,17 +43,21 @@ function notifications(): NotificationsModule | null {
 /**
  * Medication reminders on a phone.
  *
- * ── Why these are LOCAL notifications ──────────────────────────────────────────
- * Expo Go cannot receive remote push (SDK 53+ removed it), so the device cannot be told
- * about a dose by the server. Instead the app schedules each upcoming dose *on the
- * device* and the OS wakes it up. For a medication app this is arguably the better
- * mechanism anyway:
+ * ── Two delivery mechanisms, one source of truth ──────────────────────────────
+ * Dose reminders are LOCAL notifications: the app schedules each upcoming dose *on the
+ * device* and the OS wakes it up. For a medication app this is the better mechanism:
  *   - it fires with no network and no server uptime, which is when you most need it;
  *   - a dose reminder is per-device by nature — you do not want your phone buzzing for
  *     someone else's regimen, and there is no cross-device push state to get wrong;
  *   - snoozing a reminder stays on the device, so it survives the app being killed.
  *
- * The web app keeps its VAPID web-push path untouched for browser users. Same schedule,
+ * Server-originated events the device cannot know about locally — missed-dose escalations,
+ * caregiver alerts, insights, system messages — arrive as REMOTE pushes through the Expo
+ * Push Service (see `getRemotePushToken` below and `use-push-registration`). The server
+ * deliberately does not remote-push `upcoming_dose`/`due_dose` to Expo devices, because the
+ * local schedule already covers those instants and a second buzz would be a duplicate.
+ *
+ * The web app keeps its VAPID web-push path for browser users. Same schedule,
  * two delivery mechanisms, one source of truth (the `schedule` table).
  *
  * ── Why a rolling window ───────────────────────────────────────────────────────
@@ -62,6 +68,9 @@ function notifications(): NotificationsModule | null {
  */
 
 const CHANNEL_ID = "medication-reminders";
+
+/** Android channel remote (server) pushes land on; mirrors `EXPO_PUSH_CHANNEL_ID` server-side. */
+export const REMOTE_CHANNEL_ID = "alerts";
 
 /** Days of schedule to keep scheduled on the device. */
 export const REMINDER_WINDOW_DAYS = 14;
@@ -94,6 +103,16 @@ export function configureNotifications(): void {
     // notification is never shown at all.
     void Notifications.setNotificationChannelAsync(CHANNEL_ID, {
       name: "Medication reminders",
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 250, 250, 250],
+      lightColor: "#10b981",
+      sound: "default",
+    });
+    // Server-driven pushes (missed-dose escalation, caregiver alerts, insights) get their own
+    // channel so users can tune them separately from dose reminders. Must exist before the
+    // first remote push arrives — Android 8+ drops notifications for unknown channels.
+    void Notifications.setNotificationChannelAsync(REMOTE_CHANNEL_ID, {
+      name: "Alerts & updates",
       importance: Notifications.AndroidImportance.HIGH,
       vibrationPattern: [0, 250, 250, 250],
       lightColor: "#10b981",
@@ -243,4 +262,101 @@ export async function pendingCount(): Promise<number> {
   const Notifications = notifications();
   if (!Notifications) return 0;
   return (await Notifications.getAllScheduledNotificationsAsync()).length;
+}
+
+/* ── Remote push (Expo Push Service) ────────────────────────────────────────────
+ *
+ * Server-driven notifications (missed-dose escalation, caregiver alerts, insights,
+ * system messages) arrive through the Expo Push Service. The device registers its
+ * Expo push token with the server (`push.subscribe`, channel "expo"); the server's
+ * push channel fans out to it like any other subscription. Dose-time reminders are
+ * deliberately NOT part of this path — the local schedule above already covers them
+ * offline, and the server skips `upcoming_dose`/`due_dose` for expo devices so the
+ * phone never buzzes twice for one dose.
+ */
+
+/** True when running inside Expo Go, where the Expo push token API is unavailable (SDK 53+). */
+function isExpoGo(): boolean {
+  return Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
+}
+
+/**
+ * The token most recently registered with the server, kept in module state so `signOut`
+ * can unsubscribe this device without threading the value through React — after the
+ * session cookie is cleared the unsubscribe call could no longer authenticate.
+ */
+let lastRemoteToken: string | null = null;
+
+export function getLastRemotePushToken(): string | null {
+  return lastRemoteToken;
+}
+
+export function setLastRemotePushToken(token: string | null): void {
+  lastRemoteToken = token;
+}
+
+/**
+ * This device's Expo push token, or null when remote push is unavailable (web, Expo Go,
+ * missing native module, or the token request failed). Does not ask for permission —
+ * callers go through `requestPermission()` first.
+ */
+export async function getRemotePushToken(): Promise<string | null> {
+  const Notifications = notifications();
+  if (!Notifications) return null;
+  if (Platform.OS === "web") return null;
+  if (isExpoGo()) return null;
+  configureNotifications();
+
+  try {
+    // Release builds infer the project from the app itself; dev builds need the explicit
+    // projectId from the EAS config (`extra.eas.projectId` in app.json once set up).
+    const projectId =
+      Constants.easConfig?.projectId ??
+      (Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined)?.eas?.projectId;
+    const token = projectId
+      ? await Notifications.getExpoPushTokenAsync({ projectId })
+      : await Notifications.getExpoPushTokenAsync();
+    return token.data;
+  } catch {
+    // No token without native push set up (e.g. missing APNs credentials on iOS). Local
+    // reminders still work, so remote push degrades to "unavailable" rather than an error.
+    return null;
+  }
+}
+
+export interface PushResponseSubscription {
+  remove(): void;
+}
+
+/**
+ * Listen for taps on a displayed notification (local or remote). `handler` receives the
+ * notification's `data` payload; remote pushes sent by the server carry `{ url,
+ * notificationId }`, local reminders carry `{ kind: "dose-reminder", doseEventId }`.
+ * Returns null when the notifications module is unavailable.
+ */
+export function addPushResponseHandler(
+  handler: (data: Record<string, unknown>) => void,
+): PushResponseSubscription | null {
+  const Notifications = notifications();
+  if (!Notifications) return null;
+  return Notifications.addNotificationResponseReceivedListener((response) => {
+    const data = response.notification.request.content.data;
+    handler((data ?? {}) as Record<string, unknown>);
+  });
+}
+
+/**
+ * Map the web-style route the server puts in a push's `data.url` (`pushTargetHref` in
+ * `src/server/domain/notifications/channels.ts`) onto this app's expo-router paths.
+ * Destinations that do not exist here yet fall back to the home tab — landing somewhere
+ * sensible beats an unmatched-route screen.
+ */
+export function mobileRouteForPush(url: string): string {
+  if (url.startsWith("/medications/")) {
+    const id = url.slice("/medications/".length);
+    if (id) return `/medication/${id}`;
+  }
+  if (url === "/caregiver") return "/settings/caregiver";
+  // "/schedule", "/insights", "/notifications" → home until those screens exist natively.
+  return "/";
 }

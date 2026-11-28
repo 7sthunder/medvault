@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import type { Theme as ThemePreference } from "@shared/enums";
 
 import { authClient, clearStoredSession } from "@/lib/auth";
+import { getLastRemotePushToken, setLastRemotePushToken } from "@/lib/notifications";
 import { api } from "@/lib/trpc";
 
 export interface SessionUser {
@@ -50,6 +51,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const utils = api.useUtils();
 
   const signOut = useCallback(async () => {
+    // Revoke this device's remote push registration *before* the session dies — the
+    // unsubscribe call is a protected procedure, and without it the server would keep
+    // pushing the signed-out account's alerts to this phone. Best-effort: a failed call
+    // is re-pointed at whoever signs in next (the store upserts by token).
+    const pushToken = getLastRemotePushToken();
+    if (pushToken) {
+      await utils.client.push.unsubscribe.mutate({ endpoint: pushToken }).catch(() => void 0);
+      setLastRemotePushToken(null);
+    }
+
     await authClient.signOut();
     // The expo plugin's cookie write is best-effort; without this a failed sign-out
     // leaves the cookie on the device and the next person to open the app lands in the
